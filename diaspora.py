@@ -1,4 +1,4 @@
-"""Diaspora management CLI: setup credentials, fetch context, and clear topics.
+"""Diaspora management CLI: sign in, fetch context, and clear topics.
 
 Invoked as: python -m your_pkg.diaspora {setup|context|clear} ...
 """
@@ -14,12 +14,12 @@ from diaspora_context import get_diaspora_events
 
 
 def cmd_setup(_args: argparse.Namespace) -> int:
-    """Create a Diaspora user (registers credentials via Globus Auth)."""
+    """Sign in with Globus Auth, and show your Diaspora namespace."""
     from diaspora_auth import get_client
 
     client = get_client(interactive=True)
-    result = client.create_user()
-    print(json.dumps(result, indent=2, default=str))
+    result = {"status": "success", "subject": client.subject_openid, "namespace": client.namespace}
+    print(json.dumps(result, indent=2))
     return 0
 
 
@@ -48,13 +48,8 @@ def cmd_clear(args: argparse.Namespace) -> int:
         raise ValueError("give the topic once, either positionally or via --topic")
 
     client = get_client(interactive=True)
-    # recreate_topic() takes the short name within the default namespace, so
-    # accept a fully-qualified name the same way `context` does.
-    namespace, short = topic.split(".", 1) if "." in topic else (client.namespace, topic)
-    if namespace != client.namespace:
-        raise ValueError(f"topic {topic!r} is not in your namespace {client.namespace!r}")
-    result = client.recreate_topic(short)
-    print(json.dumps(result, indent=2, default=str))
+    client.reset_topic(topic)
+    print(json.dumps({"status": "success", "topic": topic}, indent=2))
     return 0
 
 
@@ -62,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Diaspora management CLI.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    subparsers.add_parser("setup", help="Create a Diaspora user (Globus Auth).")
+    subparsers.add_parser("setup", help="Sign in to Diaspora (Globus Auth).")
 
     ctx = subparsers.add_parser("context", help="Fetch recent events from a Diaspora topic.")
     ctx.add_argument("--topic", required=True, help="Diaspora topic name.")
