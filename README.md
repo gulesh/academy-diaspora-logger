@@ -2,7 +2,7 @@
 
 Academy `LogConfig` that ships agent logs to a [Diaspora](https://diaspora-project.org) Kafka topic, with built-in support for running agents on [Globus Compute](https://www.globus.org/compute).
 
-Also ships a `diaspora` CLI for managing credentials, fetching events, and clearing topics.
+Also ships a `diaspora` CLI for signing in, fetching events, and clearing topics.
 
 ## Installation
 
@@ -10,7 +10,7 @@ Also ships a `diaspora` CLI for managing credentials, fetching events, and clear
 pip install academy-diaspora-logger
 ```
 
-> **Globus Compute users:** install this package on **both** your local machine and the remote endpoint so that dill can deserialize `DiasporaLogConfig` on the worker.
+> **Globus Compute users:** install the same version of this package on **both** your local machine and the remote endpoint so that dill can deserialize `DiasporaLogConfig` on the worker.
 
 ---
 
@@ -25,7 +25,7 @@ Anywhere this package takes a topic (`DiasporaLogConfig`, `prefetch()`, `get_dia
 
 So `DiasporaLogConfig("lol1")` and `diaspora context --topic lol1` refer to the same topic. Because a `.` marks a qualified name, short names shouldn't contain one.
 
-`DiasporaLogConfig` creates the topic if it doesn't exist yet. If it can't create the topic and the topic doesn't already exist, `init_logging()` / `prefetch()` raise `DiasporaTopicError` rather than silently sending logs nowhere. If `diaspora context` prints `No partitions assigned for topic ...`, that topic does not exist.
+`DiasporaLogConfig` creates the topic if it doesn't exist yet. If it can't create the topic and you may not write to it either, `init_logging()` / `prefetch()` raise `DiasporaTopicError` rather than silently sending logs nowhere. If `diaspora context` prints `No partitions assigned for topic ...`, that topic does not exist.
 
 ---
 
@@ -51,7 +51,9 @@ async with await Manager.from_exchange_factory(
 
 ### Globus Compute (remote execution)
 
-Call `prefetch()` on your **local machine** before launching agents. It uses your locally cached Globus credentials to fetch AWS IAM keys from the Diaspora service and embeds them in the config. The remote worker receives the keys via the pickled config and never needs Globus auth itself.
+Call `prefetch()` on your **local machine** before launching agents. It uses your locally cached Globus credentials to get a Globus token for Diaspora and embeds it in the config. The remote worker receives the token via the pickled config and never needs to sign in itself.
+
+> **Keep the config secret:** until its token ends, whoever has the config can do everything in Diaspora that you can, such as read, write, share and delete your topics. The token works for no other Globus service. It lasts up to 48 hours. After that, the worker's logs no longer reach the topic, so call `prefetch()` again and relaunch the agents of a longer job.
 
 ```python
 from diaspora_logger import DiasporaLogConfig
@@ -90,7 +92,7 @@ After installation a `diaspora` command is available on your PATH.
 
 ### `diaspora setup`
 
-Register your Globus identity with Diaspora and create your IAM credentials.
+Sign in with Globus, and print your Globus ID and your namespace. Run it again if your sign-in has expired.
 
 ```bash
 diaspora setup
@@ -116,7 +118,7 @@ diaspora context --topic my-topic --time-horizon 1718000000000 --max-messages 50
 
 ### `diaspora clear`
 
-Recreate (wipe) a topic. Like `context`, it takes `--topic` with a short or fully-qualified name.
+Recreate (wipe) a topic, which also ends its sharing with other users. Like `context`, it takes `--topic` with a short or fully-qualified name.
 
 ```bash
 diaspora clear --topic my-topic
@@ -130,14 +132,17 @@ diaspora clear --topic ns-abc123.my-topic
 | Scenario | Auth | How credentials reach Kafka |
 |---|---|---|
 | Local | Globus tokens on disk | `KafkaProducer` calls `Client().create_key()` automatically |
-| Globus Compute | `prefetch()` called locally once | AWS IAM keys embedded in pickled config, used directly on worker |
+| Globus Compute | `prefetch()` called locally once | Globus token embedded in pickled config, used on worker to write over HTTPS |
 
-`prefetch()` calls `Client().create_key()` once on the local machine (where Globus tokens are cached) and stores the returned `access_key`, `secret_key`, and `endpoint` in the config object. When Academy pickles the config and ships it to the remote worker, those credentials travel with it. `init_logging()` on the remote then builds a raw `kafka.KafkaProducer` from those credentials — no Globus auth needed on the worker side.
+`prefetch()` gets a new token once on the local machine (where Globus tokens are cached) and stores it in the config object. When Academy pickles the config and ships it to the remote worker, the token travels with it. `init_logging()` on the remote then starts a thread that writes the logs through the Diaspora web service in batches — no Globus sign-in and no Kafka connection needed on the worker side.
+
+Logging on the worker only puts a record in a queue, so it never waits for the network. If the web service fails, the thread tries again every 5 seconds, which may write some records twice. What it can't deliver is reported on the worker's stderr: records over 1 MB, records beyond 10,000 waiting ones, records that the service refuses (for example because the token has ended), and how many are left `send_timeout` seconds after the agent ends.
+
+In both scenarios, a process that is forked after logging has started does not ship its logs, and nothing reports that.
 
 ## Requirements
 
 - Python ≥ 3.10
 - `academy-py >= 0.3.1`
-- `diaspora-event-sdk[kafka-python] >= 0.4.8` (older versions fail with `No module named 'diaspora_event_sdk.sdk.auth'`)
-- `kafka-python < 3`
+- `diaspora-event-sdk >= 0.6`, which installs `kafka-python` 3 (older versions can't reach the Diaspora service any more)
 - `certifi` (optional, recommended for macOS SSL)

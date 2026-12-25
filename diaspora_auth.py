@@ -11,10 +11,10 @@ class DiasporaAuthError(RuntimeError):
 
 
 class DiasporaTopicError(RuntimeError):
-    """A Kafka topic could not be created and does not already exist."""
+    """A Kafka topic could not be created, and you may not write to it either."""
 
 
-def get_client(environment: str | None = None, *, interactive: bool = False) -> Any:
+def get_client(*, interactive: bool = False) -> Any:
     """Construct a ``diaspora_event_sdk.Client``, recovering from a stale token.
 
     ``interactive=True`` retries once after clearing the token (only safe for a
@@ -23,14 +23,16 @@ def get_client(environment: str | None = None, *, interactive: bool = False) -> 
     from diaspora_event_sdk import Client
 
     def _construct() -> Any:
-        return Client(environment) if environment else Client()
+        client = Client()
+        client.namespace  # noqa: B018 -- the first request, which a stale token fails
+        return client
 
     try:
         return _construct()
     except Exception as exc:  # noqa: BLE001
         if not _is_invalid_grant(exc):
             raise
-        _clear_stale_token(environment)
+        _clear_stale_token()
         if interactive:
             return _construct()
         raise DiasporaAuthError(
@@ -39,41 +41,36 @@ def get_client(environment: str | None = None, *, interactive: bool = False) -> 
         ) from exc
 
 
-def ensure_topic(topic_name: str, environment: str | None = None, *, interactive: bool = False, client: Any = None) -> str:
+def ensure_topic(topic_name: str, *, interactive: bool = False, client: Any = None) -> str:
     """Resolve *topic_name* to its namespace-qualified form, creating it if needed.
 
     Safe to call repeatedly (existing topics are left alone). Raises
-    ``DiasporaTopicError`` if the topic could not be created and does not
-    already exist -- otherwise the producer would silently send to nowhere.
+    ``DiasporaTopicError`` if the topic could not be created and you may not
+    write to it either -- otherwise the producer would send to nowhere.
     Pass an existing ``client`` to skip a redundant ``get_client()`` call.
     """
     if client is None:
-        client = get_client(environment, interactive=interactive)
-    short = topic_name if "." not in topic_name else topic_name.split(".", 1)[1]
+        client = get_client(interactive=interactive)
     qualified = topic_name if "." in topic_name else f"{client.namespace}.{topic_name}"
 
     try:
-        result = client.create_topic(short)
-    except Exception as exc:  # noqa: BLE001
-        result = {"status": "error", "message": str(exc)}
-    if isinstance(result, dict) and result.get("status") == "success":
+        client.create_topic(qualified)
         return qualified
-    reason = result.get("message", result) if isinstance(result, dict) else result
+    except Exception as exc:  # noqa: BLE001
+        reason = str(exc)
 
-    # Create failed -- usually because the topic already exists. Confirm that
-    # before handing back a name the producer will write to.
-    namespace = qualified.split(".", 1)[0]
+    # Create failed -- usually because another user owns the topic. Confirm that
+    # they shared it before handing back a name the producer will write to.
     try:
-        namespaces = client.list_namespaces().get("namespaces", {})
+        topics = client.list_topics()
     except Exception as exc:  # noqa: BLE001
         raise DiasporaTopicError(
             f"Could not create or verify topic {qualified!r}: {reason}",
         ) from exc
-    existing = namespaces.get(namespace) or ()
-    if short in existing or qualified in existing:
+    if any(t["name"] == qualified and t["access"] != "read" for t in topics):
         return qualified
     raise DiasporaTopicError(
-        f"Topic {qualified!r} does not exist and could not be created: {reason}",
+        f"Topic {qualified!r} could not be created, and you may not write to it: {reason}",
     )
 
 
@@ -96,14 +93,14 @@ def _is_invalid_grant(exc: BaseException) -> bool:
     return any("invalid_grant" in note for note in getattr(exc, "__notes__", None) or ())
 
 
-def _clear_stale_token(environment: str | None) -> None:
+def _clear_stale_token() -> None:
     from diaspora_event_sdk.sdk.auth.globus_app import get_globus_app
 
     with contextlib.suppress(Exception):
         # sweep=True: a freshly constructed GlobusApp has no scope
         # requirements registered on it yet, so the default (sweep=False,
         # which only clears scopes it knows about) would silently no-op.
-        get_globus_app(environment=environment).logout(sweep=True)
+        get_globus_app().logout(sweep=True)
 
 
 __all__ = ["DiasporaAuthError", "DiasporaTopicError", "ensure_topic", "get_client"]
